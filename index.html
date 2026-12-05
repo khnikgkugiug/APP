@@ -423,6 +423,7 @@ input[type="time"]:focus {
 <div class="toolbar-buttons">
 <button class="btn btn-secondary" onclick="logout()">🚪 خروج</button>
 <button class="btn btn-primary" onclick="refreshData()">🔄 تحديث</button>
+<button class="btn btn-success" onclick="openNewCustomerModal()">➕ عميل جديد</button>
 <button class="btn btn-success" onclick="saveAllToSheet()">💾 حفظ الكل</button>
 <button class="btn btn-warning" id="reportsBtn" onclick="openReportsSection()" style="display:none">📊 التقارير</button>
 </div>
@@ -711,6 +712,34 @@ input[type="time"]:focus {
 </div>
 </div>
 
+<!-- New Customer Modal -->
+<div class="modal-overlay" id="newCustomerModal">
+<div class="modal-content" style="max-width:700px">
+<div class="modal-header">
+<h2>➕ عميل جديد</h2>
+<button class="modal-close" onclick="closeModal('newCustomerModal')">&times;</button>
+</div>
+<div class="modal-body">
+<div class="form-section">
+<h3>📋 البيانات الأولى</h3>
+<div class="form-grid">
+<div class="form-group"><label>اسم العميل *</label><input type="text" id="nc_name" autocomplete="off"></div>
+<div class="form-group"><label>📅 التاريخ *</label><input type="date" id="nc_date"></div>
+<div class="form-group"><label>رقم الهاتف</label><input type="tel" id="nc_phone" style="direction:ltr;text-align:right" autocomplete="off"></div>
+<div class="form-group"><label>المحافظة</label><input type="text" id="nc_governorate" list="nc_governorate_list" autocomplete="off"></div>
+<div class="form-group"><label>الولاية</label><input type="text" id="nc_state" list="nc_state_list" autocomplete="off"></div>
+</div>
+<datalist id="nc_governorate_list"></datalist>
+<datalist id="nc_state_list"></datalist>
+</div>
+</div>
+<div class="modal-footer">
+<button class="btn btn-secondary" onclick="closeModal('newCustomerModal')">إلغاء</button>
+<button class="btn btn-success" id="nc_saveBtn" onclick="saveNewCustomer()">💾 إضافة للشيت</button>
+</div>
+</div>
+</div>
+
 <!-- Supervisor Modal -->
 <div class="modal-overlay" id="supervisorModal">
 <div class="modal-content">
@@ -875,15 +904,17 @@ const CONFIG = {
     API_KEY: 'AIzaSyCBaf2mbc1jzHUg2K34sGhinFHsrSWcQ-0',
     SHEET_ID: '1h2Bk-sWVzoSIoX8kUA_uM34cNj-xvPUXpJj7lcCGoJQ',
     SHEET_NAME: 'قاعدة البيانات',
-    GAS_URL: 'https://script.google.com/macros/s/AKfycbyqks3XC_oS5G33TuP0cjKenqS8YLfzzHeyYuMAtPen-1GRfEqbUAyOYBfQ-wicramGKg/exec',
+    GAS_URL: 'https://script.google.com/macros/s/AKfycbxbZ2WCoXaioSKQlqtOJbCKZoy6PiI67mysqzEv57yHNdHFqMdy-xoafbnjObm22BgLHA/exec',
     MAX_RETRIES: 3,
-    RETRY_DELAY: 2000
+    RETRY_DELAY: 2000,
+    AUTO_REFRESH_MS: 180000,     // التحديث التلقائي الصامت: كل 3 دقايق (غيّر الرقم لو عايز أكتر أو أقل)
+    SAVE_VERIFY_DELAY_MS: 700    // الانتظار قبل التأكد من الحفظ في الشيت
 };
 
 // ═══════════════════════════════════════════════════════════
 // APP VERSION - CHANGE THIS NUMBER ON EVERY DEPLOY
 // ═══════════════════════════════════════════════════════════
-const APP_VERSION = 13;
+const APP_VERSION = 15;
 
 // Check version on page load - reload once if needed
 (function checkVersion(){
@@ -921,6 +952,7 @@ const APP_VERSION = 13;
 
 let currentUser=null,customers=[],filteredCustomers=[],currentCustomerIndex=-1,managerData={},supervisorData={},lastSavedIndex=-1;
 let filterTimeout=null,lastFilterHash='',sheetCache=null,sheetCacheTime=0;
+let sheetLoading=null,lastSheetHash='',lastSheetFetchTime=0;
 
 
 
@@ -960,6 +992,24 @@ function saveToLocalStorage(){
 
 let autoRefreshInterval=null;
 
+function hashString(s){
+    let x=5381;
+    for(let i=0;i<s.length;i++){x=((x<<5)+x+s.charCodeAt(i))|0;}
+    return x+':'+s.length;
+}
+
+// تحديث صامت في الخلفية: لا يشتغل لو الصفحة مخفية أو فيه نافذة مفتوحة أو لسه ما عدّتش المدة
+function backgroundRefresh(){
+    if(!currentUser||document.hidden) return;
+    const busy=['managerModal','supervisorModal','newCustomerModal','printModal','printSuccessModal'].some(id=>{
+        const el=document.getElementById(id);
+        return el&&el.classList.contains('active');
+    });
+    if(busy) return;
+    if(Date.now()-lastSheetFetchTime<CONFIG.AUTO_REFRESH_MS) return;
+    loadSheetData(true,true).catch(()=>{});
+}
+
 function login(role){
     currentUser=role;
     document.getElementById('loginSection').style.display='none';
@@ -981,15 +1031,14 @@ function login(role){
     
     loadSheetData(true);
     if(autoRefreshInterval) clearInterval(autoRefreshInterval);
-    autoRefreshInterval=setInterval(()=>{
-        const anyModalOpen=['managerModal','supervisorModal'].some(id=>document.getElementById(id).classList.contains('active'));
-        if(!anyModalOpen) loadSheetData(true);
-    },60000);
+    // التيك ده محلي بس (من غير أي طلب)، والتحديث الفعلي بيحصل لما تعدّي المدة في CONFIG.AUTO_REFRESH_MS
+    autoRefreshInterval=setInterval(backgroundRefresh,30000);
 }
 
 function logout(){
     currentUser=null;
     customers=[];
+    lastSheetHash='';lastSheetFetchTime=0;
     filteredCustomers=[];
     document.getElementById('loginSection').style.display='flex';
     document.getElementById('mainContent').classList.remove('active');
@@ -1071,7 +1120,14 @@ function isThisWeek(date){
     return date>=startOfWeek&&date<endOfWeek;
 }
 
-async function loadSheetData(forceRefresh=false){
+function loadSheetData(forceRefresh=false,silent=false){
+    // لو فيه تحميل شغال بالفعل نستنى نفسه ونبدأش طلب تاني (يمنع الطلبات المتكررة)
+    if(sheetLoading) return sheetLoading;
+    sheetLoading=loadSheetDataInner(forceRefresh,silent).finally(()=>{sheetLoading=null;});
+    return sheetLoading;
+}
+
+async function loadSheetDataInner(forceRefresh,silent){
     if(!forceRefresh && sheetCache && (Date.now()-sheetCacheTime)<30000){
         customers=sheetCache;
         lastFilterHash=''; // force re-render even if filter selections didn't change
@@ -1079,9 +1135,13 @@ async function loadSheetData(forceRefresh=false){
         document.getElementById('loadingSection').style.display='none';
         return;
     }
-    document.getElementById('loadingSection').style.display='block';
-    document.getElementById('customersGrid').innerHTML='';
-    document.getElementById('emptyState').style.display='none';
+    // الشاشة بتتمسح وتظهر دائرة التحميل في أول تحميل بس. بعد كده الكروت تفضل مكانها
+    const firstLoad=customers.length===0;
+    if(firstLoad&&!silent){
+        document.getElementById('loadingSection').style.display='block';
+        document.getElementById('customersGrid').innerHTML='';
+        document.getElementById('emptyState').style.display='none';
+    }
     // Snapshot of whatever is currently in memory (may include not-yet-synced local drafts)
     const savedManager={...managerData};
     const savedSupervisor={...supervisorData};
@@ -1089,11 +1149,21 @@ async function loadSheetData(forceRefresh=false){
     const sheetManagerData={};
     const sheetSupervisorData={};
     try{
-        const url=`https://sheets.googleapis.com/v4/spreadsheets/${CONFIG.SHEET_ID}/values/${encodeURIComponent(CONFIG.SHEET_NAME)}?key=${CONFIG.API_KEY}`;
+        // A:CB بس (التطبيق مش بيقرا أعمدة بعد CB) عشان الرد يبقى أصغر
+        const url=`https://sheets.googleapis.com/v4/spreadsheets/${CONFIG.SHEET_ID}/values/${encodeURIComponent(CONFIG.SHEET_NAME)}!A:CB?key=${CONFIG.API_KEY}`;
+        lastSheetFetchTime=Date.now();
         const response=await fetch(url);
         if(!response.ok) throw new Error('فشل في تحميل البيانات - تأكد من اسم الـ Sheet');
-        const data=await response.json();
+        const rawText=await response.text();
+        const newHash=hashString(rawText);
+        // الشيت ما اتغيرش من آخر مرة؟ ما نعيدش بناء الشاشة خالص
+        if(newHash===lastSheetHash&&customers.length>0){
+            if(!silent) showAlert('✅ التحديث تم - مفيش جديد','success');
+            return;
+        }
+        const data=JSON.parse(rawText);
         if(!data.values||data.values.length<2){
+            if(silent) return;
             document.getElementById('emptyState').style.display='block';
             document.getElementById('loadingSection').style.display='none';
             return;
@@ -1255,17 +1325,20 @@ async function loadSheetData(forceRefresh=false){
 
         sheetCache=customers;
         sheetCacheTime=Date.now();
+        lastSheetHash=newHash;
         lastFilterHash=''; // force re-render even if filter selections didn't change
         applyFilters();
         document.getElementById('loadingSection').style.display='none';
         const pendingCount=Object.values(managerData).filter(d=>d&&d._synced!==true).length
                           +Object.values(supervisorData).filter(d=>d&&d._synced!==true).length;
-        if(pendingCount>0) showAlert(`📦 ${pendingCount} بيانات لم تُرسل للشيت بعد - جرب "حفظ الكل"`,'info');
+        if(pendingCount>0&&!silent) showAlert(`📦 ${pendingCount} بيانات لم تُرسل للشيت بعد - جرب "حفظ الكل"`,'info');
+        else if(!silent&&!firstLoad) showAlert('✅ تم التحديث','success');
     }catch(error){
         console.error('Error:',error);
-        showAlert('❌ خطأ: '+error.message,'error');
         document.getElementById('loadingSection').style.display='none';
-        document.getElementById('emptyState').style.display='block';
+        if(silent) return;   // التحديث الصامت يفشل بهدوء وبيحاول تاني في الدورة الجاية
+        showAlert('❌ خطأ: '+error.message,'error');
+        if(customers.length===0) document.getElementById('emptyState').style.display='block';
     }
 }
 
@@ -1343,7 +1416,7 @@ function clearFilters(){
     applyFilters();
 }
 
-function refreshData(){loadSheetData(true);showAlert('🔄 تم التحديث','success')}
+function refreshData(){showAlert('🔄 جاري التحديث...','info');loadSheetData(true);}
 
 function getDateBadgeClass(date){
     if(!date) return '';
@@ -1867,7 +1940,7 @@ async function sendToSheet(rowIndex,managerDataArg,supervisorDataArg){
 
         // With no-cors we can't read response, but request WAS sent
         // Wait briefly for GAS to process
-        await new Promise(resolve=>setTimeout(resolve,2000));
+        await new Promise(resolve=>setTimeout(resolve,CONFIG.SAVE_VERIFY_DELAY_MS));
 
         // Verify by re-reading the row from sheet
         const verifyUrl=`https://sheets.googleapis.com/v4/spreadsheets/${CONFIG.SHEET_ID}/values/${encodeURIComponent(CONFIG.SHEET_NAME)}!H${rowIndex}:CB${rowIndex}?key=${CONFIG.API_KEY}`;
@@ -2212,6 +2285,124 @@ function viewDetails(index){
     modal.innerHTML=`<div class="modal-content" style="max-width:700px"><div class="modal-body">${html}</div></div>`;
     modal.onclick=function(e){if(e.target===modal)modal.remove()};
     document.body.appendChild(modal);
+}
+
+// ==================== NEW CUSTOMER ====================
+let ncSaving=false;
+
+function todayInputValue(){
+    const d=new Date();
+    return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+}
+
+function fillDatalist(id,values){
+    const dl=document.getElementById(id);
+    dl.innerHTML='';
+    [...new Set(values.map(v=>(v||'').trim()).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'ar')).forEach(v=>{
+        const o=document.createElement('option');
+        o.value=v;
+        dl.appendChild(o);
+    });
+}
+
+function openNewCustomerModal(){
+    ['nc_name','nc_phone','nc_governorate','nc_state'].forEach(id=>document.getElementById(id).value='');
+    document.getElementById('nc_date').value=todayInputValue();
+    // suggestions from existing data, so names are spelled the same way as in the sheet (keeps state reports grouped correctly)
+    fillDatalist('nc_governorate_list',customers.map(c=>c.governorate));
+    fillDatalist('nc_state_list',customers.map(c=>c.state));
+    const btn=document.getElementById('nc_saveBtn');
+    btn.disabled=false;
+    btn.textContent='💾 إضافة للشيت';
+    document.getElementById('newCustomerModal').classList.add('active');
+    setTimeout(()=>document.getElementById('nc_name').focus(),100);
+}
+
+// Look in the sheet (A:G) for the customer we just sent. Returns its row number or 0.
+async function findNewCustomerRow(name,dateStr,prevMaxRow){
+    const url=`https://sheets.googleapis.com/v4/spreadsheets/${CONFIG.SHEET_ID}/values/${encodeURIComponent(CONFIG.SHEET_NAME)}!A:G?key=${CONFIG.API_KEY}`;
+    const res=await fetch(url);
+    if(!res.ok) return 0;
+    const data=await res.json();
+    const rows=data.values||[];
+    const wanted=parseSheetDate(dateStr);
+    for(let i=rows.length-1;i>=1;i--){
+        const rowName=(rows[i][4]||'').trim();
+        if(rowName!==name) continue;
+        const rowNum=i+1;
+        if(rowNum>prevMaxRow) return rowNum;
+        if(wanted&&isSameDate(parseSheetDate(rows[i][1]),wanted)) return rowNum;
+    }
+    return 0;
+}
+
+async function saveNewCustomer(){
+    if(ncSaving) return;
+    const name=document.getElementById('nc_name').value.trim().replace(/\s+/g,' ');
+    const dateStr=document.getElementById('nc_date').value;
+    const phone=document.getElementById('nc_phone').value.trim();
+    const governorate=document.getElementById('nc_governorate').value.trim();
+    const state=document.getElementById('nc_state').value.trim();
+
+    if(!name){showAlert('⚠️ اكتب اسم العميل','error');document.getElementById('nc_name').focus();return;}
+    if(!dateStr){showAlert('⚠️ اختر التاريخ','error');document.getElementById('nc_date').focus();return;}
+
+    const wanted=parseSheetDate(dateStr);
+    const dup=customers.find(c=>c.name.trim()===name&&isSameDate(c.parsedDate,wanted));
+    if(dup&&!confirm('يوجد عميل بنفس الاسم والتاريخ بالفعل. هل تريد إضافته مرة أخرى؟')) return;
+
+    ncSaving=true;
+    const btn=document.getElementById('nc_saveBtn');
+    btn.disabled=true;
+    btn.textContent='⏳ جاري الإضافة...';
+    showSaveIndicator(true);
+
+    const prevMaxRow=customers.reduce((m,c)=>Math.max(m,c.rowIndex),1);
+    // same requestId on every attempt: the backend ignores a repeated id, so a retry can never add the customer twice
+    const requestId=Date.now()+'-'+Math.random().toString(36).slice(2,8);
+    const payload={
+        action:'addCustomer',
+        requestId:requestId,
+        customer:{name:name,date:dateStr,phone:phone,governorate:governorate,state:state},
+        timestamp:new Date().toISOString()
+    };
+
+    const send=()=>fetch(CONFIG.GAS_URL,{
+        method:'POST',
+        headers:{'Content-Type':'text/plain;charset=utf-8'},
+        body:JSON.stringify(payload),
+        mode:'no-cors'
+    });
+
+    try{
+        let newRow=0;
+        for(let attempt=0;attempt<2&&!newRow;attempt++){
+            await send();
+            for(let i=0;i<4&&!newRow;i++){
+                await new Promise(r=>setTimeout(r,i===0?800:1500));
+                newRow=await findNewCustomerRow(name,dateStr,prevMaxRow);
+            }
+        }
+        if(!newRow) throw new Error('لم يتم التأكد من الإضافة في الشيت. اضغط تحديث وراجع قبل المحاولة مرة أخرى');
+
+        closeModal('newCustomerModal');
+        // show the new customer right away: filter on its date, clear the search
+        document.getElementById('searchInput').value='';
+        document.getElementById('dateFilter').value='custom';
+        document.getElementById('customDate').value=dateStr;
+        document.getElementById('customDateGroup').style.display='block';
+        if(sheetLoading){try{await sheetLoading;}catch(e){}}   // لو فيه تحديث شغال نستناه، وبعدها نحمّل نسخة فيها العميل الجديد
+        await loadSheetData(true);
+        showAlert('✅ تمت إضافة العميل للشيت','success');
+    }catch(error){
+        console.error('❌ addCustomer:',error);
+        showAlert('❌ '+error.message,'error');
+        btn.disabled=false;
+        btn.textContent='💾 إضافة للشيت';
+    }finally{
+        ncSaving=false;
+        showSaveIndicator(false);
+    }
 }
 
 function closeModal(id){
@@ -2893,13 +3084,15 @@ input[type="time"]:focus {
 
 
 
+document.addEventListener('visibilitychange',function(){ if(!document.hidden) backgroundRefresh(); });
+
 document.addEventListener('keydown',function(e){
     if(e.key==='Escape'){
-        ['managerModal','supervisorModal','printModal','printSuccessModal'].forEach(id=>closeModal(id));
+        ['managerModal','supervisorModal','newCustomerModal','printModal','printSuccessModal'].forEach(id=>closeModal(id));
         const viewModal=document.getElementById('viewModal');
         if(viewModal) viewModal.remove();
     }
 });
-</script
+</script>
 </body>
 </html>
